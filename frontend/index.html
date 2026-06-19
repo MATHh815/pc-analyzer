@@ -1,0 +1,239 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>PC Analyzer — 电脑卡顿诊断</title>
+<script src="https://unpkg.com/vue@3/dist/vue.global.prod.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/echarts@5/dist/echarts.min.js"></script>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div id="app">
+  <!-- 粒子背景 -->
+  <canvas id="bg-canvas"></canvas>
+  <script>
+  (function(){
+    const c = document.getElementById('bg-canvas');
+    const ctx = c.getContext('2d');
+    let w, h, particles = [];
+    function resize(){ w=c.width=innerWidth; h=c.height=innerHeight; }
+    resize(); window.addEventListener('resize', resize);
+    class P {
+      constructor(){ this.reset(); }
+      reset(){ this.x=Math.random()*w; this.y=Math.random()*h; this.vx=(Math.random()-0.5)*0.3; this.vy=(Math.random()-0.5)*0.3; this.r=Math.random()*2+0.5; this.a=Math.random()*0.3+0.05; }
+      update(){ this.x+=this.vx; this.y+=this.vy; if(this.x<0||this.x>w||this.y<0||this.y>h) this.reset(); }
+      draw(){ ctx.beginPath(); ctx.arc(this.x,this.y,this.r,0,Math.PI*2); ctx.fillStyle=`rgba(99,102,241,${this.a})`; ctx.fill(); }
+    }
+    for(let i=0;i<60;i++) particles.push(new P());
+    function draw(){
+      ctx.clearRect(0,0,w,h);
+      particles.forEach(p=>{ p.update(); p.draw(); });
+      for(let i=0;i<particles.length;i++){
+        for(let j=i+1;j<particles.length;j++){
+          const dx=particles[i].x-particles[j].x, dy=particles[i].y-particles[j].y;
+          const dist=Math.sqrt(dx*dx+dy*dy);
+          if(dist<100){ ctx.beginPath(); ctx.moveTo(particles[i].x,particles[i].y); ctx.lineTo(particles[j].x,particles[j].y); ctx.strokeStyle=`rgba(99,102,241,${0.04*(1-dist/100)})`; ctx.lineWidth=0.5; ctx.stroke(); }
+        }
+      }
+      requestAnimationFrame(draw);
+    }
+    draw();
+  })();
+  </script>
+
+  <!-- 顶栏 -->
+  <header class="header">
+    <div class="logo">
+      <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8"/><path d="M12 17v4"/></svg>
+      <span>PC 诊断</span>
+      <span class="ver">v1.0</span>
+    </div>
+    <nav class="tabs">
+      <button v-for="t in tabs" :key="t.id" :class="['tab', {active: tab===t.id}]" @click="tab=t.id; onTabSwitch()">
+        <span class="tab-icon">{{ t.icon }}</span>
+        <span>{{ t.label }}</span>
+      </button>
+    </nav>
+    <div class="header-right">
+      <span v-if="scanTime" class="scan-time">上次扫描：{{ scanTime }}</span>
+      <button class="btn-scan" @click="doScan" :disabled="loading">
+        <span :class="{loading:loading}">⟳</span> {{ loading ? '扫描中...' : '重新扫描' }}
+      </button>
+    </div>
+  </header>
+
+  <main class="main">
+    <!-- ═══ 仪表盘 ═══ -->
+    <section v-show="tab==='dashboard'" class="page" :class="{show: true}">
+      <!-- 评分卡片 -->
+      <div class="score-card">
+        <div class="score-left">
+          <div class="score-circle" :style="{'--pct': scorePct, '--color': scoreColor}">
+            <span class="score-num">{{ data.score ?? '--' }}</span>
+            <span class="score-text">{{ data.level ?? '--' }}</span>
+          </div>
+        </div>
+        <div class="score-right">
+          <div class="score-title">系统健康评分</div>
+          <div class="score-tags">
+            <span v-for="c in (data.root_causes||[])" :key="c" class="tag">⚠ {{ c }}</span>
+          </div>
+          <div class="score-grid">
+            <div class="sg-item">
+              <span class="sg-num">{{ processes.length }}</span>
+              <span class="sg-label">运行进程</span>
+            </div>
+            <div class="sg-item">
+              <span class="sg-num warn">{{ processes.filter(p=>p.is_bloat).length }}</span>
+              <span class="sg-label">流氓进程</span>
+            </div>
+            <div class="sg-item">
+              <span class="sg-num">{{ (data.recs||[]).length }}</span>
+              <span class="sg-label">优化建议</span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 指标卡片 -->
+      <div class="dim-grid">
+        <div v-for="d in dimCards" :key="d.key" class="dim-card" :style="{'--accent': d.color}">
+          <div class="dim-top">
+            <span class="dim-icon">{{ d.icon }}</span>
+            <span class="dim-name">{{ d.name }}</span>
+            <span class="dim-val">{{ d.val }}<small>{{ d.unit }}</small></span>
+          </div>
+          <div class="dim-bar"><div class="dim-fill" :style="{width: d.pct+'%', background: d.color}"></div></div>
+          <div class="dim-detail">{{ d.detail }}</div>
+        </div>
+      </div>
+
+      <!-- 图表区 -->
+      <div class="charts-row">
+        <div class="chart-card w2">
+          <div class="chart-title">💾 CPU & 内存占比</div>
+          <div id="chart-cpu-mem" class="chart-box"></div>
+        </div>
+        <div class="chart-card">
+          <div class="chart-title">🔝 Top 10 进程 (按内存)</div>
+          <div id="chart-top10" class="chart-box"></div>
+        </div>
+      </div>
+
+      <div class="charts-row">
+        <div class="chart-card">
+          <div class="chart-title">📊 各维度评分</div>
+          <div id="chart-radar" class="chart-box chart-sm"></div>
+        </div>
+        <div class="chart-card">
+          <div class="chart-title">💿 C盘空间</div>
+          <div id="chart-disk" class="chart-box chart-sm"></div>
+        </div>
+        <div class="chart-card">
+          <div class="chart-title">☠️ 流氓进程</div>
+          <div id="chart-bloat" class="chart-box chart-sm"></div>
+        </div>
+      </div>
+
+      <!-- 一键修复 -->
+      <button class="btn-fix" @click="genFix" :disabled="fixing">
+        {{ fixing ? '正在生成脚本...' : '⚡ 一键生成优化脚本' }}
+      </button>
+      <div v-if="fixScript" class="fix-box">
+        <div class="fix-header">
+          <span>优化脚本</span>
+          <button class="btn-sm" @click="copyFix">📋 复制</button>
+          <button class="btn-sm" @click="fixScript=''">✕ 关闭</button>
+        </div>
+        <pre>{{ fixScript }}</pre>
+      </div>
+    </section>
+
+    <!-- ═══ 进程 ═══ -->
+    <section v-show="tab==='processes'" class="page" :class="{show: true}">
+      <div class="page-header">
+        <h2>进程列表</h2>
+        <div class="search-box">
+          <input v-model="procFilter" placeholder="搜索进程..." class="search-input">
+        </div>
+        <span class="page-count">共 {{ processes.length }} 个进程</span>
+      </div>
+      <div class="table-wrap">
+        <table class="table">
+          <thead><tr><th>进程名</th><th>CPU (秒)</th><th>内存</th><th>状态</th></tr></thead>
+          <tbody>
+            <tr v-for="(p,i) in filteredProcs" :key="p.name+i" :class="{bloat: p.is_bloat}" :style="{animationDelay: i*15+'ms'}">
+              <td class="tc-name">{{ p.name }}</td>
+              <td>{{ p.cpu_seconds }}</td>
+              <td>{{ p.mem_mb }} MB</td>
+              <td><span v-if="p.is_bloat" class="b-bloat">流氓</span><span v-else class="b-safe">正常</span></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- ═══ 启动项 ═══ -->
+    <section v-show="tab==='startup'" class="page" :class="{show: true}">
+      <div class="page-header">
+        <h2>启动项管理</h2>
+        <span class="page-count">共 {{ startupItems.length }} 项</span>
+      </div>
+      <div class="table-wrap">
+        <table class="table">
+          <thead><tr><th>名称</th><th>命令</th><th>来源</th><th>状态</th></tr></thead>
+          <tbody>
+            <tr v-for="(s,i) in startupItems" :key="s.name+i" :class="{bloat: s.is_bloat}" :style="{animationDelay: i*15+'ms'}">
+              <td class="tc-name">{{ s.name }}</td>
+              <td class="tc-cmd">{{ s.command?.substring(0,60) }}</td>
+              <td>{{ s.source }}</td>
+              <td><span v-if="s.is_bloat" class="b-bloat">非必要</span><span v-else class="b-safe">正常</span></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- ═══ 报告 ═══ -->
+    <section v-show="tab==='report'" class="page" :class="{show: true}">
+      <div class="report-card">
+        <h2>诊断报告</h2>
+        <p class="report-summary">{{ data.analysis?.summary ?? '请先扫描系统' }}</p>
+        <div v-for="(causes,cat) in (data.analysis?.categories||{})" :key="cat">
+          <h3>▸ {{ cat }}</h3>
+          <ul><li v-for="c in causes" :key="c">{{ c }}</li></ul>
+        </div>
+      </div>
+
+      <div class="rec-list">
+        <h2>优化建议</h2>
+        <div v-for="r in (data.recs||[])" :key="r.id" :class="['rec-item', r.priority]">
+          <div class="rec-head">
+            <span class="rec-ico">{{ r.priority==='high'?'🔴':r.priority==='medium'?'🟡':'🟢' }}</span>
+            <span class="rec-title">{{ r.title }}</span>
+            <span class="rec-cat">{{ r.category }}</span>
+          </div>
+          <div class="rec-desc">{{ r.description }}</div>
+        </div>
+      </div>
+
+      <button class="btn-fix" @click="genFix">⚡ 生成修复脚本</button>
+      <div v-if="fixScript" class="fix-box">
+        <div class="fix-header">
+          <span>修复脚本</span>
+          <button class="btn-sm" @click="fixScript=''">✕ 关闭</button>
+        </div>
+        <pre>{{ fixScript }}</pre>
+      </div>
+    </section>
+  </main>
+
+  <!-- Toast -->
+  <transition name="fade">
+    <div v-if="error" class="toast">{{ error }}</div>
+  </transition>
+</div>
+<script src="assets/main.js"></script>
+</body>
+</html>
